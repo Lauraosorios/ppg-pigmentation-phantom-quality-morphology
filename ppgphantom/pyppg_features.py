@@ -8,6 +8,11 @@ One pyPPG run per recording x channel produces BOTH:
 so SQIs and morphology come from the identical segmentation, pulse for pulse.
 No additional quality gating is applied.
 
+pyPPG settings are the package defaults with one exception: the diastolic
+peak (dp) is searched from the dicrotic notch up to the next pulse onset,
+instead of up to onset + 0.80 x pulse length (see diastolic_peak). At 120 bpm
+the default window can end before the diastolic peak of the phantom pulse.
+
 Requires pyPPG==1.0.73 (see requirements.txt).
 """
 
@@ -18,9 +23,10 @@ import numpy as np
 import pandas as pd
 from dotmap import DotMap
 from scipy.interpolate import CubicSpline
+from scipy.signal import find_peaks
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import FS, PPG_DIR, recording_id   # noqa: E402
+from config import FS, recording_id   # noqa: E402
 
 from pyPPG import PPG, Fiducials                # noqa: E402
 import pyPPG.preproc as PP                      # noqa: E402
@@ -33,7 +39,7 @@ import pyPPG.ppg_bm.derivs_ratios as DR         # noqa: E402
 from ppgphantom.filtering import ac_component, dc_component, noise_component   # noqa: E402
 from ppgphantom.segmentation import PulseSegment                               # noqa: E402
 
-# pyPPG biomarker -> name used in the manuscript tables.
+# pyPPG biomarker -> name used in the article tables.
 RENAMED_BIOMARKERS = {
     "Tsp": "CT",            # divided by Tpi below -> fraction of the pulse interval
     "Ab/Aa": "APG b/a",
@@ -65,9 +71,39 @@ EXCLUDED_BIOMARKERS = {
 NORMALISE_BY_TPI = ["Tb-c", "Tb-d", "Tp1-dp", "Tp2-dp"]
 
 
-def load_recording(skin: str, rep: int, hr: int, flow: int, ppg_dir: str = PPG_DIR) -> pd.DataFrame | None:
+def load_recording(ppg_dir: str, skin: str, rep: int, hr: int, flow: int) -> pd.DataFrame | None:
     path = os.path.join(ppg_dir, recording_id(skin, rep, hr, flow) + ".csv")
     return pd.read_csv(path) if os.path.exists(path) else None
+
+
+def _as_float(s: pd.Series) -> np.ndarray:
+    return pd.to_numeric(s, errors="coerce").astype("Float64").to_numpy(dtype=float, na_value=np.nan)
+
+
+def diastolic_peak(ppg: np.ndarray, vpg: np.ndarray, fp: pd.DataFrame) -> np.ndarray:
+    """Diastolic peak per pulse, following pyPPG's FpCollection.get_diastolic_peak
+    (first PPG maximum after the dicrotic notch; if there is none, first VPG
+    maximum after the e point), with the search window extended to the next
+    pulse onset."""
+    on, dn, e, off = _as_float(fp["on"]), _as_float(fp["dn"]), _as_float(fp["e"]), _as_float(fp["off"])
+    nxt = np.append(on[1:], off[-1:])      # next onset; last pulse: its offset (= next onset)
+    out = np.full(len(dn), np.nan)
+    max_locs, start = None, None
+    for i in range(len(dn)):
+        try:
+            end = int(nxt[i])
+            try:
+                start = int(dn[i])
+                max_locs, _ = find_peaks(ppg[start:end])
+                if len(max_locs) == 0:
+                    start = int(e[i])
+                    max_locs, _ = find_peaks(vpg[start:end])
+            except Exception:   # noqa: BLE001 -- same handling as pyPPG
+                pass
+            out[i] = max_locs[0] + start
+        except Exception:      # noqa: BLE001
+            pass
+    return out
 
 
 def run_pyppg(signal_v: np.ndarray, fs: int, name: str,
@@ -94,7 +130,11 @@ def run_pyppg(signal_v: np.ndarray, fs: int, name: str,
     s.ppg, s.vpg, s.apg, s.jpg = prep.get_signals(s=s)
 
     ppg_obj = PPG(s=s, check_ppg_len=False)
-    fp = Fiducials(fp=FP.FpCollection(s=ppg_obj).get_fiducials(s=ppg_obj))
+    fiducials = FP.FpCollection(s=ppg_obj).get_fiducials(s=ppg_obj)
+    dp = diastolic_peak(np.asarray(ppg_obj.ppg), np.asarray(ppg_obj.vpg), fiducials)
+    dp_vals = pd.array([int(round(v)) if np.isfinite(v) else pd.NA for v in dp], dtype="Int64")
+    fiducials["dp"] = dp_vals if str(fiducials["dp"].dtype) == "Int64" else dp_vals.astype(float)
+    fp = Fiducials(fp=fiducials)
 
     bm_vals = {}
     for get_fn in (PS.get_ppg_sig, SR.get_sig_ratios, PD.get_ppg_derivs, DR.get_derivs_ratios):
@@ -136,20 +176,24 @@ def _biomarker_table(bm_vals: dict) -> pd.DataFrame:
     return out
 
 
-def extract_recording_channel(raw: np.ndarray, name: str, fs: int = FS):
-    """One channel of one recording -> (morphology_df, segments), row-for-row
-    aligned, or (None, None) if pyPPG found no usable pulses."""
+def extract_recording_channel(raw: np.ndarray, name: str, fs: int = FS, capture_derivatives: bool = False):
+    """One channel of one recording -> (morphology_df, segments, derivatives),
+    morphology_df and segments row-for-row aligned; (None, None, None) if pyPPG
+    found no usable pulses. derivatives (only if capture_derivatives) holds,
+    per retained pulse, pyPPG's filtered PPG and third derivative (JPG) from
+    onset to offset, and the systolic peak, p1 and p2 positions as fractions
+    of the pulse (onset 0, offset 1)."""
     ac, dc, noise = ac_component(raw), dc_component(raw), noise_component(raw)
     n = min(len(ac), len(dc), len(noise))
     ac, dc, noise = ac[:n], dc[:n], noise[:n]
 
     # pyPPG sees the correctly oriented AC recombined with the DC baseline.
-    _, fp, bm_vals = run_pyppg(ac + dc, fs, name)
+    ppg_obj, fp, bm_vals = run_pyppg(ac + dc, fs, name)
     fp_df = fp.get_fp()
 
     out = _biomarker_table(bm_vals)
     if out.empty:
-        return None, None
+        return None, None, None
 
     # Biomarker series are usually one pulse shorter than the fiducial table
     # (pyPPG drops the trailing incomplete pulse): keep only matching pulses.
@@ -158,7 +202,7 @@ def extract_recording_channel(raw: np.ndarray, name: str, fs: int = FS):
     ibis = (fp_valid["off"] - fp_valid["on"]).to_numpy(dtype=float) / fs
     ibis = ibis[np.isfinite(ibis) & (ibis > 0)]
     if len(ibis) == 0:
-        return None, None
+        return None, None, None
     med_ibi_samples = max(int(round(float(np.median(ibis)) * fs)), 4)
 
     segments, keep_idx = [], []
@@ -181,8 +225,8 @@ def extract_recording_channel(raw: np.ndarray, name: str, fs: int = FS):
         ac_norm = ((resampled - p_min) / (p_max - p_min)
                    if p_max > p_min else np.full(med_ibi_samples, np.nan))
 
-        # Pulse arrays are stored at float32 precision, as in the HDF5 pulse
-        # cache the published SQI values were computed from.
+        # Pulse arrays are held at float32 precision, the precision at which
+        # the reported SQI values were computed.
         f32 = lambda a: np.asarray(a, dtype=np.float32).astype(np.float64)   # noqa: E731
         segments.append(PulseSegment(
             start=onset, end=offset, ac=f32(ac_seg), dc=f32(dc_seg), noise=f32(noise_seg),
@@ -191,6 +235,31 @@ def extract_recording_channel(raw: np.ndarray, name: str, fs: int = FS):
         keep_idx.append(idx)
 
     if not segments:
-        return None, None
+        return None, None, None
 
-    return out.loc[keep_idx].reset_index(drop=True), segments
+    derivatives = _pulse_derivatives(ppg_obj, fp_df.loc[keep_idx]) if capture_derivatives else None
+    return out.loc[keep_idx].reset_index(drop=True), segments, derivatives
+
+
+def _pulse_derivatives(ppg_obj, fp_df: pd.DataFrame) -> dict:
+    """Per pulse: PPG min-max normalised, JPG divided by the same PPG range
+    (third derivative of the normalised pulse), and sp / p1 / p2 positions
+    as fractions of the pulse. Pulses without finite on/off/sp/p1/p2 are skipped."""
+    ppg, jpg = np.asarray(ppg_obj.ppg, float), np.asarray(ppg_obj.jpg, float)
+    fpd = fp_df[["on", "off", "sp", "p1", "p2"]].astype(float)
+    fpd = fpd[np.isfinite(fpd).all(axis=1) & (fpd["off"] > fpd["on"])]
+    pulses = {"ppg": [], "jpg": [], "sp_frac": [], "p1_frac": [], "p2_frac": []}
+    for _, r in fpd.iterrows():
+        on, off = int(r["on"]), int(r["off"])
+        if off >= len(ppg):
+            continue
+        seg_p, seg_j = ppg[on:off + 1], jpg[on:off + 1]
+        rng = seg_p.max() - seg_p.min()
+        if rng <= 0:
+            continue
+        pulses["ppg"].append((seg_p - seg_p.min()) / rng)
+        pulses["jpg"].append(seg_j / rng)
+        span = off - on
+        for pt in ("sp", "p1", "p2"):
+            pulses[f"{pt}_frac"].append((r[pt] - on) / span)
+    return pulses
