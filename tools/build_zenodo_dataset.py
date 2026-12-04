@@ -25,7 +25,7 @@ import sys
 import pandas as pd
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import FS, SKIN_LABELS, TABLES_DIR, iter_recordings, recording_id   # noqa: E402
+from config import FS, SKIN_LABELS, DEFAULT_OUTPUT_DIR, iter_recordings, recording_id   # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -48,6 +48,8 @@ def main():
     ap.add_argument("--source", required=True,
                     help="local Dataset/ folder containing PPG/PPG_Decoded and Pressure/Pressure_Decoded")
     ap.add_argument("--out", required=True, help="output folder for the deposit (must not exist or be empty)")
+    ap.add_argument("--derived-dir", default=os.path.join(DEFAULT_OUTPUT_DIR, "intermediate"),
+                    help="folder with the recording-level tables written by reproduce_all.py")
     ap.add_argument("--no-derived", action="store_true", help="do not include the recording-level tables")
     ap.add_argument("--zip", action="store_true", help="also zip each data folder for upload")
     args = ap.parse_args()
@@ -91,13 +93,13 @@ def main():
     if not args.no_derived:
         os.makedirs(os.path.join(args.out, "derived"), exist_ok=True)
         for name in ("recording_sqi_table.csv", "recording_morphology_table.csv"):
-            s_path = os.path.join(TABLES_DIR, name)
+            s_path = os.path.join(args.derived_dir, name)
             if os.path.exists(s_path):
                 d_path = os.path.join(args.out, "derived", name)
                 shutil.copyfile(s_path, d_path)
                 copied.append(d_path)
             else:
-                print(f"  [warn] {name} not found in {TABLES_DIR} -- skipped")
+                print(f"  [warn] {name} not found in {args.derived_dir} -- skipped")
 
     shutil.copyfile(os.path.join(HERE, "zenodo_README.txt"), os.path.join(args.out, "README.txt"))
 

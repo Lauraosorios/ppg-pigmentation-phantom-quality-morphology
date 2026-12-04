@@ -1,6 +1,7 @@
 cff-version: 1.2.0
 message: "If you use this code, please cite the article and the dataset."
 title: "PPG signal quality and morphology across skin pigmentation levels: finger phantom analysis code"
+version: 2.0.0
 authors:
   - family-names: Osorio-Sanchez
     given-names: Laura
@@ -14,6 +15,16 @@ authors:
 license: MIT
 doi: 10.5281/zenodo.23210570
 repository-code: https://github.com/Lauraosorios/ppg-pigmentation-phantom-quality-morphology
+preferred-citation:
+  type: article
+  title: "Photoplethysmography (PPG) signal quality and morphology features across skin pigmentation levels using a multilayer vascular finger phantom"
+  authors:
+    - family-names: Osorio-Sanchez
+      given-names: Laura
+    - family-names: May
+      given-names: James M.
+    - family-names: Kyriacou
+      given-names: Panicos
 references:
   - type: dataset
     title: "PPG and pressure recordings from a multilayer vascular finger phantom with pale, medium and dark skin tone layers"

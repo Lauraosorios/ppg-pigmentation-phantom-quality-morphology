@@ -118,8 +118,9 @@ Columns:
 ----------------------------
 Recording-level inputs to the statistical analysis in the article: one row
 per recording x channel (81 x 5 = 405 rows), each value the median over all
-pulses detected by pyPPG 1.0.73. They can be regenerated from PPG/ with the
-code repository (scripts/01_extract_features.py).
+pulses detected by pyPPG 1.0.73 (diastolic peak searched up to the next
+pulse onset). They can be regenerated from PPG/ with the code repository
+(reproduce_all.py, written to outputs/intermediate/).
 
 Key columns: skin (P/M/D), replicate, hr (bpm), co_lmin (target flow,
 L/min), channel.
