@@ -1,6 +1,6 @@
 """
 features.py -- the analysed feature set (38 morphology features + 9 SQIs),
-their families (manuscript S1 Table) and one-line descriptions.
+their families (article S1 Table) and one-line descriptions.
 
 Morphology features exported by pyppg_features.py but NOT analysed are listed
 in NUMERICALLY_UNSTABLE: scale-dependent (retain a raw amplitude term) or with
@@ -14,7 +14,7 @@ NUMERICALLY_UNSTABLE = {
     "Asp/(Tpi-Tsp)", "Asp/deltaT",
 }
 
-# feature -> (family, description). Order fixes the row order of every output table.
+# feature -> (family, description). This order sets the row order of every output table.
 MORPHOLOGY_FEATURES = {
     "CT": ("Timing", "Time from pulse onset to systolic peak, as a fraction of pulse interval"),
     "APG b/a": ("Amplitude/area", "Ratio of APG turning-point amplitudes b and a"),

@@ -1,80 +1,76 @@
 """
-trend.py -- ordered pigmentation trend (pale -> medium -> dark) and its
-consistency across the nine heart rate x target flow states.
+trend.py -- ordered pigmentation trend (pale -> medium -> dark) for every
+feature x channel combination (47 features x 5 channels = 235).
 
-Per feature x channel:
-  1. each recording is already reduced to its median over pulses
-     (recording-level tables);
-  2. the three replicates of each skin x HR x flow condition are reduced to
-     their median -> 27 observations (9 states x 3 skin tones);
-  3. Jonckheere-Terpstra test with the order P < M < D; effect size r = Z / sqrt(N),
-     classified negligible (<0.10), small (<0.30), moderate (<0.50), large (>=0.50);
-  4. per state: sign of the pale -> dark change compared with the pooled
-     direction, and the standardised mean difference
-     SMD = (dark - pale) / SD of the 27 aggregated values.
+Data layout: the nine heart-rate x target-flow states are blocks; within each
+block the three skin tones are the ordered treatments. Each cell is the median
+of the three replicate recordings, after rounding every recording value to
+ROUND_SIG significant figures (so that values differing only by floating-point
+noise tie).
+
+Per combination:
+  - Page's L test for ordered alternatives: exact one-sided p-values from the
+    permutation distribution of within-block ranks (tie-aware); two-sided
+    p = min(1, 2 x min(one-sided)).
+  - Benjamini-Hochberg q over all 235 two-sided p-values.
+  - rho_bar: mean within-state Spearman correlation between tone order and
+    value, with a 95% block-bootstrap CI (states resampled with replacement).
+  - Kendall's tau-b between tone order and value, pooled over the 27 cells,
+    with a 95% block-bootstrap CI. In a resample, pairs formed between two
+    copies of the same drawn state are excluded, so within-state pairs are
+    not over-weighted.
+  - Median dark - pale difference over the nine states with a 95%
+    block-bootstrap CI, and the number of states whose dark - pale sign
+    matches the sign of rho_bar.
+  - MDC95 = 1.96 x sqrt(2) x s_w, with s_w the pooled SD of the three
+    replicate recordings over the 27 skin x state conditions.
+  - Tier: robust = q < 0.05, |median dark - pale| > MDC95 and Page's L
+    direction (sign of rho_bar) identical in each replicate analysed on its
+    own; exploratory = q < 0.05 but not robust; not significant = q >= 0.05.
 """
 
+import itertools
 import os
 import sys
 
 import numpy as np
 import pandas as pd
-from scipy.stats import norm
+from scipy.stats import kendalltau, rankdata
+from statsmodels.stats.multitest import multipletests
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from config import CHANNELS, HEART_RATES, TARGET_FLOWS, SKIN_TONES   # noqa: E402
+from config import (ROUND_SIG, N_BOOT, BOOT_SEED, ALPHA_Q, MDC_Z, REPLICATES, SKIN_TONES,   # noqa: E402
+                    CHANNELS)
 
-EFFECT_BINS = [(0.10, "negligible/flat"), (0.30, "small"), (0.50, "moderate")]
-
-
-def jonckheere_terpstra(groups: list) -> tuple:
-    """Returns (JT, E_JT, Var_JT, Z, two-sided p). Positive Z = increasing
-    across the group order. Normal approximation, ties counted as 0.5,
-    no tie correction to the variance."""
-    groups = [np.asarray(g, dtype=float) for g in groups]
-    groups = [g[np.isfinite(g)] for g in groups]
-    groups = [g for g in groups if len(g) > 0]
-    k = len(groups)
-    if k < 2:
-        return np.nan, np.nan, np.nan, np.nan, np.nan
-    n = np.array([len(g) for g in groups], dtype=float)
-    N = int(n.sum())
-    if N < 3:
-        return np.nan, np.nan, np.nan, np.nan, np.nan
-
-    JT = 0.0
-    for i in range(k - 1):
-        for j in range(i + 1, k):
-            diff = groups[j][:, None] - groups[i][None, :]
-            JT += float(np.sum(diff > 0)) + 0.5 * float(np.sum(diff == 0))
-
-    E_JT = (N ** 2 - float(np.sum(n ** 2))) / 4.0
-    Var_JT = (N ** 2 * (2 * N + 3) - float(np.sum(n ** 2 * (2 * n + 3)))) / 72.0
-    if Var_JT <= 0:
-        return JT, E_JT, Var_JT, np.nan, np.nan
-
-    z = (JT - E_JT) / float(np.sqrt(Var_JT))
-    p = 2.0 * float(norm.sf(abs(z)))
-    return JT, E_JT, Var_JT, float(z), float(p)
+META_COLS = ["skin", "replicate", "hr", "co_lmin", "channel"]
+KEY_COLS = ["feature", "mode", "wavelength"]
+TIERS = ["robust", "exploratory", "not_significant"]
+_TONE_ORDER = np.arange(1, len(SKIN_TONES) + 1, dtype=float)
 
 
-def effect_size_class(r: float) -> str:
-    if not np.isfinite(r):
-        return "n/a"
-    for cutoff, label in EFFECT_BINS:
-        if abs(r) < cutoff:
-            return label
-    return "large"
+# =============================================================================
+# Data preparation
+# =============================================================================
+
+def round_sig(x: np.ndarray, sig: int = ROUND_SIG) -> np.ndarray:
+    """Round to `sig` significant figures via decimal formatting, so values that
+    round to the same decimal become identical floats."""
+    x = np.asarray(x, dtype=float)
+    flat = [float(f"{v:.{sig}g}") if np.isfinite(v) else v for v in x.ravel()]
+    return np.array(flat, dtype=float).reshape(x.shape)
 
 
-def _direction(r: float) -> str:
-    if not np.isfinite(r) or r == 0:
-        return "flat"
-    return "increasing" if r > 0 else "decreasing"
+def round_table(df: pd.DataFrame, sig: int = ROUND_SIG) -> pd.DataFrame:
+    """Copy of a recording-level table with every non-metadata float column rounded."""
+    out = df.copy()
+    for c in out.columns:
+        if c not in META_COLS and pd.api.types.is_float_dtype(out[c]):
+            out[c] = round_sig(out[c].to_numpy(), sig)
+    return out
 
 
-def pivot_states(df: pd.DataFrame, feature: str, channel: str) -> pd.DataFrame:
-    """Replicate medians: index (hr, co_lmin) -> columns P / M / D."""
+def state_matrix(df: pd.DataFrame, feature: str, channel: str) -> pd.DataFrame:
+    """Replicate median per (hr, co_lmin) state (rows) and skin tone (columns P, M, D)."""
     sub = df[df["channel"] == channel]
     med = sub.groupby(["skin", "hr", "co_lmin"])[feature].median().reset_index()
     piv = med.pivot(index=["hr", "co_lmin"], columns="skin", values=feature)
@@ -84,130 +80,216 @@ def pivot_states(df: pd.DataFrame, feature: str, channel: str) -> pd.DataFrame:
     return piv[SKIN_TONES].sort_index()
 
 
-def run_trend_analysis(features: pd.DataFrame, morph_df: pd.DataFrame,
-                       sqi_df: pd.DataFrame) -> tuple:
-    """Returns (jt_df, state_df): one row per feature x channel, and one row
-    per feature x channel x haemodynamic state."""
-    jt_rows, state_rows = [], []
+# =============================================================================
+# Page's L test (exact, tie-aware)
+# =============================================================================
 
-    for frow in features.itertuples(index=False):
-        feat, fam = frow.feature, frow.feature_family
-        df_src = morph_df if frow.source_table == "morphology" else sqi_df
-        if feat not in df_src.columns:
-            print(f"  [skip] {feat} not found in {frow.source_table} table")
-            continue
-
-        for channel in CHANNELS:
-            if channel not in df_src["channel"].unique():
-                continue
-            piv = pivot_states(df_src, feat, channel)
-            groups = [piv[s].dropna().to_numpy() for s in SKIN_TONES]
-            JT, _, _, Z, p = jonckheere_terpstra(groups)
-            N = sum(len(g) for g in groups)
-            # r = Z / sqrt(N) is not strictly bounded by 1 (max ~1.04 for 3 x 9);
-            # values are clipped to [-1, 1] as reported in the manuscript.
-            r = float(np.clip(Z / np.sqrt(N), -1, 1)) if np.isfinite(Z) and N > 0 else np.nan
-            direction = _direction(r)
-            mode, wavelength = channel.split(" ", 1)
-
-            jt_rows.append({
-                "feature": feat, "feature_family": fam, "mode": mode, "wavelength": wavelength,
-                "channel": channel, "N": N, "JT_statistic": JT, "Z": Z, "p_value": p, "r": r,
-                "direction": direction, "effect_size_class": effect_size_class(r),
-            })
-
-            all_vals = np.concatenate(groups)
-            sd27 = float(np.std(all_vals, ddof=1)) if len(all_vals) > 1 else np.nan
-
-            for (hr, flow), row in piv.iterrows():
-                pale, medium, dark = row["P"], row["M"], row["D"]
-                if pd.isna(pale) or pd.isna(medium) or pd.isna(dark):
-                    shape = "incomplete"
-                elif pale < medium < dark:
-                    shape = "increasing"
-                elif pale > medium > dark:
-                    shape = "decreasing"
-                else:
-                    shape = "non-monotonic"
-
-                # Headline consistency measure: sign of the pale -> dark change.
-                if pd.isna(pale) or pd.isna(dark):
-                    pd_dir = "incomplete"
-                elif dark > pale:
-                    pd_dir = "increasing"
-                elif dark < pale:
-                    pd_dir = "decreasing"
-                else:
-                    pd_dir = "flat"
-
-                smd = ((dark - pale) / sd27
-                       if np.isfinite(sd27) and sd27 > 0 and not pd.isna(dark) and not pd.isna(pale)
-                       else np.nan)
-
-                state_rows.append({
-                    "feature": feat, "feature_family": fam, "mode": mode, "wavelength": wavelength,
-                    "channel": channel, "hr": hr, "co_lmin": flow,
-                    "pale": pale, "medium": medium, "dark": dark,
-                    "pale_dark_direction": pd_dir,
-                    "agrees_pale_dark_with_overall": pd_dir in ("increasing", "decreasing") and pd_dir == direction,
-                    "pale_to_dark_smd": smd,
-                    "monotonic_shape": shape,
-                    "agrees_monotonic_with_overall": shape in ("increasing", "decreasing") and shape == direction,
-                    "overall_r": r, "overall_direction": direction,
-                })
-
-    return pd.DataFrame(jt_rows), pd.DataFrame(state_rows)
+def _within_block_ranks(Y: np.ndarray) -> np.ndarray:
+    return rankdata(Y, method="average", axis=1)
 
 
-def state_consistency_summary(state_df: pd.DataFrame) -> pd.DataFrame:
-    """One row per feature x channel: proportion of the 9 states agreeing with
-    the pooled direction, and mean / min / max pale -> dark SMD."""
+def _page_null_pmf_doubled(ranks: np.ndarray) -> np.ndarray:
+    """Exact null distribution of 2L: each block's observed rank vector is
+    permuted over the k ordered treatments with equal probability,
+    independently across blocks (average ranks are multiples of 0.5, so 2L is
+    an integer)."""
+    k = ranks.shape[1]
+    j = np.arange(1, k + 1)
+    perms = np.array(list(itertools.permutations(range(k))))
+    pmf = np.array([1.0])
+    for r in ranks:
+        vals = (np.rint(2.0 * r).astype(int)[perms] * j).sum(axis=1)
+        pmf = np.convolve(pmf, np.bincount(vals, minlength=vals.max() + 1) / len(perms))
+    return pmf
+
+
+def page_l_test(Y: np.ndarray) -> dict:
+    """Page's L for an (n_blocks, k) matrix with columns in hypothesised order."""
+    Y = np.asarray(Y, dtype=float)
+    n, k = Y.shape
+    ranks = _within_block_ranks(Y)
+    L2 = int(np.rint(2.0 * (ranks * np.arange(1, k + 1)).sum()))
+    pmf = _page_null_pmf_doubled(ranks)
+    p_inc = float(min(1.0, pmf[L2:].sum()))
+    p_dec = float(min(1.0, pmf[:L2 + 1].sum()))
+    return {"page_L": L2 / 2.0, "page_p_increasing": p_inc, "page_p_decreasing": p_dec,
+            "page_p_two_sided": float(min(1.0, 2.0 * min(p_inc, p_dec)))}
+
+
+# =============================================================================
+# Effect sizes and bootstrap
+# =============================================================================
+
+def block_spearman(Y: np.ndarray) -> np.ndarray:
+    """Per-block Spearman correlation between tone order and value (Pearson
+    correlation of tone order with within-block average ranks); 0 for a block
+    whose values are all equal."""
+    ranks = _within_block_ranks(np.asarray(Y, dtype=float))
+    t = _TONE_ORDER - _TONE_ORDER.mean()
+    rc = ranks - ranks.mean(axis=1, keepdims=True)
+    denom = np.sqrt((t ** 2).sum() * (rc ** 2).sum(axis=1))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        rho = (rc * t).sum(axis=1) / denom
+    return np.where(denom > 0, rho, 0.0)
+
+
+def kendall_tau_b(Y: np.ndarray) -> float:
+    """Kendall's tau-b between tone order (1, 2, 3) and value over all cells."""
+    Y = np.asarray(Y, dtype=float)
+    return float(kendalltau(np.tile(_TONE_ORDER, Y.shape[0]), Y.ravel(), variant="b")[0])
+
+
+def bootstrap_indices(n_blocks: int, n_boot: int = N_BOOT, seed: int = BOOT_SEED) -> np.ndarray:
+    """(n_boot, n_blocks) block indices drawn with replacement; shared by every combination."""
+    return np.random.default_rng(seed).integers(0, n_blocks, size=(n_boot, n_blocks))
+
+
+def percentile_ci(samples: np.ndarray) -> tuple[float, float]:
+    lo, hi = np.nanpercentile(np.asarray(samples, float), [2.5, 97.5])
+    return float(lo), float(hi)
+
+
+def _block_counts(idx: np.ndarray, n_blocks: int) -> np.ndarray:
+    out = np.zeros((idx.shape[0], n_blocks), dtype=float)
+    np.add.at(out, (np.repeat(np.arange(idx.shape[0]), idx.shape[1]), idx.ravel()), 1.0)
+    return out
+
+
+def _weighted_pair_sum(P_block: np.ndarray, m: np.ndarray) -> np.ndarray:
+    """Sum over pairs of distinct original observations of w * P, with w = m_s m_t
+    between different blocks and w = m_s within a block (pairs between two
+    copies of the same drawn block excluded)."""
+    full = np.einsum("bs,st,bt->b", m, P_block, m)
+    diag = np.diag(P_block)
+    return full - (m ** 2) @ diag + m @ diag
+
+
+def tau_b_bootstrap(Y: np.ndarray, idx: np.ndarray) -> np.ndarray:
+    """Pooled tau-b for every block-bootstrap resample in idx (B, n_blocks)."""
+    Y = np.asarray(Y, dtype=float)
+    n, k = Y.shape
+    N = n * k
+    x = np.tile(np.arange(1, k + 1), n).astype(float)
+    y = Y.ravel()
+    blk = np.repeat(np.arange(n), k)
+    sx = np.sign(x[:, None] - x[None, :])
+    sy = np.sign(y[:, None] - y[None, :])
+    offdiag = ~np.eye(N, dtype=bool)
+
+    def to_block(P):
+        P = np.where(offdiag, P, 0.0)
+        out = np.zeros((n, n))
+        np.add.at(out, (blk[:, None].repeat(N, 1), blk[None, :].repeat(N, 0)), P)
+        return out
+
+    m = _block_counts(idx, n)
+    S = _weighted_pair_sum(to_block(sx * sy), m) / 2.0
+    n0 = _weighted_pair_sum(to_block(np.ones((N, N))), m) / 2.0
+    n1 = _weighted_pair_sum(to_block((sx == 0).astype(float)), m) / 2.0
+    n2 = _weighted_pair_sum(to_block((sy == 0).astype(float)), m) / 2.0
+    denom = np.sqrt((n0 - n1) * (n0 - n2))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(denom > 0, S / denom, np.nan)
+
+
+# =============================================================================
+# One feature x channel
+# =============================================================================
+
+def analyse_combination(Y: np.ndarray, idx: np.ndarray) -> dict:
+    """All statistics for one (9 states x 3 tones) matrix."""
+    Y = np.asarray(Y, dtype=float)
+    res = page_l_test(Y)
+
+    rho_blocks = block_spearman(Y)
+    rho_bar = float(rho_blocks.mean())
+    res["rho_bar"] = rho_bar
+    res["rho_bar_ci_low"], res["rho_bar_ci_high"] = percentile_ci(rho_blocks[idx].mean(axis=1))
+
+    res["kendall_tau_b"] = kendall_tau_b(Y)
+    res["tau_b_ci_low"], res["tau_b_ci_high"] = percentile_ci(tau_b_bootstrap(Y, idx))
+
+    pale, medium, dark = Y[:, 0], Y[:, 1], Y[:, 2]
+    diff = dark - pale
+    res["median_pale"] = float(np.median(pale))
+    res["median_medium"] = float(np.median(medium))
+    res["median_dark"] = float(np.median(dark))
+    res["median_dark_minus_pale"] = float(np.median(diff))
+    res["dmp_ci_low"], res["dmp_ci_high"] = percentile_ci(np.median(diff[idx], axis=1))
+
+    sgn = np.sign(rho_bar)
+    res["direction"] = "increasing" if sgn > 0 else "decreasing" if sgn < 0 else "flat"
+    res["n_states_sign_match_rho"] = int((np.sign(diff) == sgn).sum()) if sgn != 0 else np.nan
+    res["haemo_range_pale"] = float(pale.max() - pale.min())
+    return res
+
+
+def replicate_agreement(df: pd.DataFrame, feature: str, channel: str, overall_sign: float) -> bool:
+    """True if the sign of rho_bar is the same nonzero sign in each replicate
+    analysed on its own and equals the sign of the replicate-median analysis."""
+    signs = []
+    for rep in REPLICATES:
+        Y = state_matrix(df[df["replicate"] == rep], feature, channel).dropna().to_numpy(float)
+        signs.append(np.sign(block_spearman(Y).mean()))
+    return bool(signs[0] != 0 and all(s == signs[0] for s in signs) and signs[0] == overall_sign)
+
+
+def measurement_error(df: pd.DataFrame, feature: str, channel: str) -> dict:
+    """Pooled within-condition SD of the 3 replicates over the 27 skin x state
+    conditions, and MDC95."""
+    g = df[df["channel"] == channel].groupby(["skin", "hr", "co_lmin"])[feature]
+    counts = g.count()
+    if len(counts) != 27 or (counts != 3).any():
+        raise ValueError(f"{feature} / {channel}: expected 27 conditions x 3 replicates")
+    s_w = float(np.sqrt(g.var(ddof=1).mean()))
+    return {"s_w": s_w, "mdc95": MDC_Z * np.sqrt(2.0) * s_w}
+
+
+# =============================================================================
+# All 235 combinations
+# =============================================================================
+
+def run_trend_analysis(features: pd.DataFrame, morph_df: pd.DataFrame, sqi_df: pd.DataFrame) -> pd.DataFrame:
+    """One row per feature x channel, with q values and tiers.
+
+    features: feature, feature_family, source_table ("morphology" or "sqi").
+    morph_df / sqi_df: recording-level tables (one row per recording x channel)."""
+    tables = {"morphology": round_table(morph_df), "sqi": round_table(sqi_df)}
+    idx = bootstrap_indices(9)
     rows = []
-    for (feat, channel), g in state_df.groupby(["feature", "channel"], sort=False):
-        eff = g["pale_to_dark_smd"].dropna()
-        rows.append({
-            "feature": feat, "feature_family": g["feature_family"].iloc[0],
-            "mode": g["mode"].iloc[0], "wavelength": g["wavelength"].iloc[0], "channel": channel,
-            "overall_r": g["overall_r"].iloc[0], "overall_direction": g["overall_direction"].iloc[0],
-            "n_states": len(g),
-            "n_pale_dark_increasing": int((g["pale_dark_direction"] == "increasing").sum()),
-            "n_pale_dark_decreasing": int((g["pale_dark_direction"] == "decreasing").sum()),
-            "proportion_agree_pale_dark": int(g["agrees_pale_dark_with_overall"].sum()) / 9,
-            "mean_pale_to_dark_smd": eff.mean() if len(eff) else np.nan,
-            "min_pale_to_dark_smd": eff.min() if len(eff) else np.nan,
-            "max_pale_to_dark_smd": eff.max() if len(eff) else np.nan,
-            "n_increasing_monotonic": int((g["monotonic_shape"] == "increasing").sum()),
-            "n_decreasing_monotonic": int((g["monotonic_shape"] == "decreasing").sum()),
-            "n_nonmonotonic": int((g["monotonic_shape"] == "non-monotonic").sum()),
-            "n_incomplete": int((g["monotonic_shape"] == "incomplete").sum()),
-            "proportion_agree_monotonic": int(g["agrees_monotonic_with_overall"].sum()) / 9,
-        })
-    return pd.DataFrame(rows)
+    for fr in features.itertuples(index=False):
+        df = tables[fr.source_table]
+        for channel in CHANNELS:
+            Y = state_matrix(df, fr.feature, channel).dropna().to_numpy(float)
+            res = analyse_combination(Y, idx)
+            mode, wavelength = channel.split(" ", 1)
+            rows.append({"feature": fr.feature, "feature_family": fr.feature_family, "mode": mode,
+                         "wavelength": wavelength, "channel": channel, **res,
+                         "replicates_agree": replicate_agreement(df, fr.feature, channel, np.sign(res["rho_bar"])),
+                         **measurement_error(df, fr.feature, channel)})
+    out = pd.DataFrame(rows)
+    out["page_q_fdr_bh"] = multipletests(out["page_p_two_sided"], method="fdr_bh")[1]
+    return assign_tiers(out)
 
 
-def moderate_large_table(jt_df: pd.DataFrame, summary_df: pd.DataFrame) -> pd.DataFrame:
-    """Manuscript Table 3: feature x channel combinations with |r| >= 0.30,
-    sorted by |r|, with state agreement and mean (range) SMD."""
-    t = jt_df[jt_df["effect_size_class"].isin(["moderate", "large"])].copy()
-    t = t.assign(_abs_r=t["r"].abs()).sort_values("_abs_r", ascending=False).drop(columns="_abs_r")
-    key = ["feature", "mode", "wavelength"]
-    t = t.merge(summary_df[key + ["proportion_agree_pale_dark", "mean_pale_to_dark_smd",
-                                  "min_pale_to_dark_smd", "max_pale_to_dark_smd"]],
-                on=key, how="left").reset_index(drop=True)
-    t["state_agreement"] = (t["proportion_agree_pale_dark"] * 9).round().astype(int).astype(str) + "/9"
-    t["smd_display"] = t.apply(
-        lambda row: f"{row.mean_pale_to_dark_smd:.2f} ({row.min_pale_to_dark_smd:.2f} to "
-                    f"{row.max_pale_to_dark_smd:.2f})", axis=1)
-    return t[["feature", "feature_family", "mode", "wavelength", "p_value", "r", "effect_size_class",
-              "state_agreement", "mean_pale_to_dark_smd", "min_pale_to_dark_smd", "max_pale_to_dark_smd",
-              "smd_display"]]
+def assign_tiers(res: pd.DataFrame) -> pd.DataFrame:
+    d, mdc = res["median_dark_minus_pale"], res["mdc95"]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        res["delta_over_mdc"] = d / mdc
+        res["delta_over_haemo_range"] = d.abs() / res["haemo_range_pale"]
+    res["above_mdc"] = d.abs() > mdc
+    sig = res["page_q_fdr_bh"] < ALPHA_Q
+    robust = sig & res["above_mdc"] & res["replicates_agree"]
+    res["tier"] = np.where(robust, "robust", np.where(sig, "exploratory", "not_significant"))
 
-
-def smd_by_state_table(table3: pd.DataFrame, state_df: pd.DataFrame) -> pd.DataFrame:
-    """Per-state pale -> dark SMD for the Table 3 combinations (S3 Table)."""
-    key = ["feature", "mode", "wavelength"]
-    state = state_df.merge(table3[key], on=key, how="inner").copy()
-    state["state_label"] = state["hr"].astype(str) + "bpm_" + state["co_lmin"].astype(str) + "Lmin"
-    piv = state.pivot(index=key, columns="state_label", values="pale_to_dark_smd")
-    piv = piv[[f"{hr}bpm_{f}Lmin" for hr in HEART_RATES for f in TARGET_FLOWS]].reset_index()
-    return table3[key + ["feature_family", "r", "p_value", "effect_size_class"]].merge(piv, on=key, how="left")
+    def reason(r: pd.Series) -> str:
+        if r["tier"] != "exploratory":
+            return ""
+        out = []
+        if not r["above_mdc"]:
+            out.append("a")
+        if not r["replicates_agree"]:
+            out.append("b")
+        return ", ".join(out)
+    res["reason_not_robust"] = res.apply(reason, axis=1)
+    return res

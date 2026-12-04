@@ -1,5 +1,5 @@
 """
-sqi.py -- pulse-level signal quality indices (manuscript Table 1).
+sqi.py -- pulse-level signal quality indices (article Table 1).
 
 Morphology consistency (time + amplitude normalised pulse, ac_norm):
     TMCC, Skewness, Kurtosis, Shannon Entropy, Sample Entropy
